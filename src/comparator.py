@@ -90,6 +90,12 @@ class MetadataComparator:
         # --- Author Comparison ---
         bib_authors = self.normalizer.normalize_author_list(bib_entry.author)
         
+        # Check for DBLP disambiguation IDs in bib entry author names
+        raw_author_list = self.normalizer.parse_author_list(bib_entry.author)
+        for raw_auth in raw_author_list:
+            if self.normalizer.has_dblp_disambiguation_id(raw_auth.strip()):
+                issues.append(f"DBLP disambiguation ID in author: '{raw_auth.strip()}'")
+        
         # Handle different author formats (list vs string)
         fetched_authors_raw = getattr(fetched_data, 'authors', [])
         if isinstance(fetched_authors_raw, str):
@@ -178,13 +184,36 @@ class MetadataComparator:
     
     def _names_match(self, name1: str, name2: str) -> bool:
         """Check if two names match (handles abbreviated names)."""
-        words1 = name1.split()
-        words2 = name2.split()
+        # Normalize
+        def split_name(n):
+            parts = n.lower().replace('.', '').split()
+            # Handle "Last, First"
+            if len(parts) >= 2 and ',' in n:
+                # If comma is present in original string, assume "Last, First"
+                # But normalize_author_name usually handles this.
+                # Here we assume inputs are already normalized name strings "First Last"
+                pass 
+            return parts
+
+        words1 = split_name(name1)
+        words2 = split_name(name2)
         if not words1 or not words2: return False
         
-        # Last name must match
+        # Last name must match (assuming last word is last name)
         if words1[-1] != words2[-1]:
-            # Try reversed format check
-            if words1[0] != words2[-1] and words1[-1] != words2[0]:
-                return False
+             return False
+             
+        # First name check:
+        # If both have first names, they must compatible
+        if len(words1) > 1 and len(words2) > 1:
+            f1 = words1[0]
+            f2 = words2[0]
+            
+            # If one is just an initial
+            if len(f1) == 1 or len(f2) == 1:
+                if f1[0] != f2[0]: return False
+            else:
+                # Both full names - must match
+                if f1 != f2: return False
+                
         return True

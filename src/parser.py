@@ -293,7 +293,20 @@ class BibParser:
             if entry.volume: db_entry['volume'] = entry.volume
             if entry.number: db_entry['number'] = entry.number
             if entry.doi: db_entry['doi'] = entry.doi
+            elif 'doi' in db_entry:
+                # DOI was removed (e.g., by DOI mismatch sanitizer)
+                del db_entry['doi']
             if entry.url: db_entry['url'] = entry.url
+            
+            # Handle entry type consistency:
+            # inproceedings should use booktitle, not journal
+            if entry.entry_type.lower() == 'inproceedings':
+                if not entry.journal and 'journal' in db_entry:
+                    del db_entry['journal']
+            # article should use journal, not booktitle
+            elif entry.entry_type.lower() == 'article':
+                if not entry.booktitle and 'booktitle' in db_entry:
+                    del db_entry['booktitle']
             
             db_entries.append(db_entry)
             

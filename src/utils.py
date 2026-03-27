@@ -15,6 +15,10 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskPr
 class TextNormalizer:
     """Utility class for normalizing text for comparison."""
     
+    # DBLP disambiguation ID pattern: 4-digit number at end of author name
+    # e.g. "Tian Tan 0019", "Wei Li 0119", "Zejun Ma 0001"
+    DBLP_DISAMBIG_PATTERN = re.compile(r'\s+\d{4}\s*$')
+    
     # LaTeX command patterns
     LATEX_COMMANDS = [
         (r'\\textbf\{([^}]*)\}', r'\1'),
@@ -97,11 +101,32 @@ class TextNormalizer:
         return re.sub(r'[^\w\s]', '', text)
     
     @classmethod
+    def strip_dblp_disambiguation_id(cls, name: str) -> str:
+        """Strip DBLP disambiguation suffix (4-digit number) from author name.
+        
+        DBLP appends codes like '0001', '0019' to disambiguate homonymous authors.
+        e.g. 'Tian Tan 0019' -> 'Tian Tan'
+             'Wei Li 0119'   -> 'Wei Li'
+        """
+        if not name:
+            return name
+        return cls.DBLP_DISAMBIG_PATTERN.sub('', name).strip()
+    
+    @classmethod
+    def has_dblp_disambiguation_id(cls, name: str) -> bool:
+        """Check if an author name contains a DBLP disambiguation ID."""
+        if not name:
+            return False
+        return bool(cls.DBLP_DISAMBIG_PATTERN.search(name))
+
+    @classmethod
     def normalize_author_name(cls, name: str) -> str:
         """Normalize author name format."""
         if not name: return ""
         name = cls.normalize_latex(name)
         name = cls.normalize_unicode(name)
+        # Strip DBLP disambiguation IDs before further processing
+        name = cls.strip_dblp_disambiguation_id(name)
         name = re.sub(r'\s+', ' ', name).strip()
         if ',' in name:
             parts = name.split(',', 1)
@@ -111,10 +136,17 @@ class TextNormalizer:
         return re.sub(r'[^\w\s]', '', name)
     
     @classmethod
+    def parse_author_list(cls, authors: str) -> list[str]:
+        """Parse author string into a list of raw author names."""
+        if not authors: return []
+        # Split by ' and ', keeping original formatting
+        return re.split(r'\s+and\s+', authors, flags=re.IGNORECASE)
+
+    @classmethod
     def normalize_author_list(cls, authors: str) -> list[str]:
         """Parse and normalize a list of authors."""
         if not authors: return []
-        author_list = re.split(r'\s+and\s+', authors, flags=re.IGNORECASE)
+        author_list = cls.parse_author_list(authors)
         normalized = []
         for author in author_list:
             norm = cls.normalize_author_name(author.strip())

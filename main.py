@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
+import copy
 
 from src.parser import BibParser
 from src.fetcher import (
@@ -24,7 +25,9 @@ from src.fetcher import (
     SemanticScholarFetcher, OpenAlexFetcher, ScholarFetcher
 )
 from src.comparator import MetadataComparator, EntryReport
-from src.utils import ProgressDisplay
+from src.sanitizer import BibSanitizer
+from src.ui import BibUI
+from src.utils import ProgressDisplay, TextNormalizer
 @dataclass
 class WorkflowStep:
     name: str
@@ -79,6 +82,7 @@ def run_fix_and_verify(bib_path: Path, workflow):
     """Run validation, auto-fix issues, and verify."""
     progress = ProgressDisplay()
     bib_parser = BibParser()
+    ui = BibUI()
     
     print(f"📚 BibGuard - Auto-Fix & Verify")
     print(f"   Target: {bib_path}\n")
@@ -101,60 +105,160 @@ def run_fix_and_verify(bib_path: Path, workflow):
         'dblp': DBLPFetcher(),
     }
     comparator = MetadataComparator()
+    sanitizer = BibSanitizer()
     
     fixed_count = 0
-    removed_count = 0
     updated_entries = []
+    fixed_details = {} # Key: entry_key, Value: list of changes
+    removed_details = [] # List of (entry_key, reason)
+    manual_review_queue = [] # List of (entry, best_result, candidates)
     
-    with progress.progress_context(len(entries), "Validating & Fixing") as prog:
+    # --- Phase 0: Sanitize (Offline Checks) ---
+    print("🧹 Running formatting sanity checks...")
+    sanitize_fixes = sanitizer.sanitize_all(entries)
+    ui.show_sanitize_report(sanitize_fixes)
+    
+    # If sanitization made changes, save immediately so Phase 1 works on clean data
+    if sanitize_fixes:
+        bib_parser.save_entries(str(bib_path), entries)
+        # Merge sanitize fixes into fixed_details for the final report
+        for key, fixes in sanitize_fixes.items():
+            if key not in fixed_details:
+                fixed_details[key] = []
+            for fix in fixes:
+                fixed_details[key].append(fix.description)
+            fixed_count += 1
+    
+    # --- Phase 1: Analysis (Fetch Only) ---
+    analysis_results = []
+    
+    with progress.progress_context(len(entries), "Analyzing Entries") as prog:
         with ThreadPoolExecutor(max_workers=min(10, len(entries))) as executor:
             futures = {executor.submit(validate_entry, e, workflow, fetchers, comparator): e for e in entries}
             
             for future in as_completed(futures):
                 entry = futures[future]
                 try:
-                    result = future.result()
-                    
-                    # Auto-fix logic
-                    should_keep = True
-                    
-                    if result.confidence > 0.85 and result.fetched_data:
-                         # High confidence -> Fix
-                         if apply_fix(entry, result.fetched_data):
-                             fixed_count += 1
-                             prog.mark_warning() # Fixed
-                         else:
-                             prog.mark_success()
-                    elif result.is_match:
-                        # Good match (even if confidence not super high, though usually it aligns) -> Keep
-                        prog.mark_success()
-                    else:
-                        # Low confidence AND Not a match -> REMOVE
-                        # This covers:
-                        # 1. Hallucinations (not found)
-                        # 2. Wrong papers (low match matching something else)
-                        should_keep = False
-                        removed_count += 1
-                        prog.mark_error()
-                    
-                    if should_keep:
-                        updated_entries.append(entry)
-                    prog.update(entry.key, "Processed", 1)
-                except Exception:
+                    best_result, candidates = future.result()
+                    analysis_results.append((entry, best_result, candidates))
+                    prog.update(entry.key, "Analyzed", 1)
+                except Exception as e:
                     prog.mark_error()
                     prog.update(entry.key, "Failed", 1)
-                    updated_entries.append(entry)
+                    # Keep valid entry even if fetch failed
+                    analysis_results.append((entry, None, []))
+
+    # --- Phase 2: Meaningful Report ---
+    # Categorize results
+    to_fix = []
+    to_review = []
+    to_remove = []
+    ok_entries = []
+    
+    for entry, best_result, candidates in analysis_results:
+        if not best_result: 
+            ok_entries.append(entry)
+            continue
+            
+        if best_result.confidence > 0.85 and best_result.fetched_data:
+            to_fix.append((entry, best_result))
+        elif best_result.is_match:
+            ok_entries.append(entry)
+        elif candidates:
+            to_review.append((entry, best_result, candidates))
+        else:
+            to_remove.append(entry)
+            
+    # Visualize Analysis Report
+    ui.show_analysis_report(ok_entries, to_fix, to_review, to_remove)
+    
+    if not (to_fix or to_review or to_remove):
+        return
+
+    # --- Phase 3: Apply Fixes ---
+    print(f"\n🚀 Applying fixes...")
+    
+    updated_entries = []
+    # Add OK entries first (preserve order if we cared, but we sort later usually)
+    updated_entries.extend(ok_entries)
+    
+    # Process Fixes
+    for entry, best_result in to_fix:
+        changes = apply_fix(entry, best_result.fetched_data)
+        if changes:
+             fixed_count += 1
+             fixed_details[entry.key] = changes
+        updated_entries.append(entry)
+        
+    # Process Removals
+    for entry in to_remove:
+        removed_details.append((entry, "No matching metadata found in any source"))
+        # Do NOT add to updated_entries
+    
+    # Process Reviews (Add to queue)
+    for item in to_review:
+        manual_review_queue.append(item)
+        updated_entries.append(item[0]) # Add tentatively, filter later if removed
+
+
+    # --- Interactive Manual Review ---
+    if manual_review_queue:
+        print(f"\n\n🔍 Manual Review Required for {len(manual_review_queue)} entries:")
+        
+        # Sort by key for consistent order
+        manual_review_queue.sort(key=lambda x: x[0].key)
+        
+        entries_to_remove = set()
+        
+        for entry, best_res, candidates in manual_review_queue:
+            ui.show_manual_review(entry, best_res, candidates, apply_fix)
+            
+            while True:
+                choice = input(f"\nSelect [1-{len(candidates)}], (s)kip, (r)emove, or (q)uit: ").strip().lower()
+                
+                if choice == 'q':
+                    print("Exiting manual review.")
+                    # Keep remaining in queue as is (already in updated_entries)
+                    break
+                elif choice == 's':
+                    print("Skipped.")
+                    break
+                elif choice == 'r':
+                    print("Marked for removal.")
+                    entries_to_remove.add(entry.key)
+                    removed_details.append((entry, "Removed by user during manual review"))
+                    break
+                elif choice.isdigit():
+                    idx = int(choice) - 1
+                    if 0 <= idx < len(candidates):
+                        selected = candidates[idx]
+                        changes = apply_fix(entry, selected.fetched_data)
+                        if changes:
+                            fixed_count += 1
+                            if entry.key not in fixed_details: fixed_details[entry.key] = []
+                            fixed_details[entry.key].extend(changes)
+                            print(f"Applied: {', '.join(changes)}")
+                        else:
+                            print("No changes needed for selected source.")
+                        break
+                    else:
+                        print("Invalid selection.")
+                else:
+                    print("Invalid input.")
+            
+            if choice == 'q':
+                break
+        
+        # Filter out removed entries
+        if entries_to_remove:
+            updated_entries = [e for e in updated_entries if e.key not in entries_to_remove]
 
     # Overwrite file if changes made
-    if fixed_count > 0 or removed_count > 0:
-        print(f"\n✏️  Updates:")
-        if fixed_count > 0: print(f"   - Fixed {fixed_count} entries (metadata updated)")
-        if removed_count > 0: print(f"   - Removed {removed_count} invalid/hallucinated entries")
-        
+    # Overwrite file if changes made (beyond Phase 0 sanitization)
+    has_phase1_changes = any(k not in sanitize_fixes for k in fixed_details) or removed_details
+    if has_phase1_changes or fixed_count > len(sanitize_fixes):
         bib_parser.save_entries(str(bib_path), updated_entries)
-        print("✓ File saved.")
-    else:
-        print("\n✓ No changes needed.")
+
 
     # --- Pass 2: Double Check ---
     print("\n🔄 Double checking (Re-validation)...")
@@ -164,15 +268,16 @@ def run_fix_and_verify(bib_path: Path, workflow):
     
     with progress.progress_context(len(entries), "Verifying") as prog:
          with ThreadPoolExecutor(max_workers=min(10, len(entries))) as executor:
+            # Note: validate_entry now returns tuple, need to handle
             futures = {executor.submit(validate_entry, e, workflow, fetchers, comparator): e for e in entries}
             
             for future in as_completed(futures):
                 entry = futures[future]
                 try:
-                    result = future.result()
-                    reports.append(EntryReport(entry=entry, comparison=result))
+                    best_result, _ = future.result() # Ignore candidates in verify pass
+                    reports.append(EntryReport(entry=entry, comparison=best_result))
                     
-                    if result.is_match:
+                    if best_result.is_match:
                         prog.mark_success()
                     else:
                         prog.mark_error()
@@ -187,19 +292,15 @@ def run_fix_and_verify(bib_path: Path, workflow):
     issues = sum(1 for r in reports if r.comparison and r.comparison.has_issues)
     not_found = sum(1 for r in reports if r.comparison and not r.comparison.is_match and not r.comparison.has_issues)
     
-    print("\n" + "=" * 50)
-    print("📊 Final Status")
-    print("=" * 50)
-    print(f"  Total:     {total}")
-    print(f"  ✓ Verified: {verified}")
-    print(f"  ⚠ Issues:   {issues}")
-    print(f"  ✗ Not found:{not_found}")
+    
+    # Visual Final Status
+    ui.show_final_report(total, verified, issues, not_found, reports, fixed_count, fixed_details, removed_details)
     print("")
 
 
-def apply_fix(entry, data) -> bool:
-    """Update entry metadata from fetched data. Returns True if changes were made."""
-    changed = False
+def apply_fix(entry, data) -> list:
+    """Update entry metadata from fetched data. Returns list of changes strings."""
+    changes = []
     
     # Helper to clean string
     def clean(s): return str(s).strip() if s else ""
@@ -207,40 +308,79 @@ def apply_fix(entry, data) -> bool:
     # Title
     new_title = clean(data.title)
     if new_title and new_title.lower() != entry.title.lower():
+        changes.append(f"Title: {entry.title} -> {new_title}")
         entry.title = new_title
-        changed = True
         
     # Year
     new_year = clean(getattr(data, 'year', ''))
     if new_year and new_year != entry.year:
+        changes.append(f"Year: {entry.year} -> {new_year}")
         entry.year = new_year
-        changed = True
         
-    # Author
-    new_authors = getattr(data, 'authors', [])
-    if isinstance(new_authors, list):
-        new_author_str = " and ".join(str(a) for a in new_authors)
-    else:
-        new_author_str = clean(new_authors)
+    # Author: Smart Merge Strategy
+    # We want to adopt new authors (completeness) but preserve the existing format (e.g. "Last, First")
+    # if the author essentially matches.
+    
+    current_authors_raw = TextNormalizer.parse_author_list(entry.author)
+    current_authors_norm = [TextNormalizer.normalize_author_name(a) for a in current_authors_raw]
+    
+    new_authors_list = getattr(data, 'authors', [])
+    if isinstance(new_authors_list, str):
+        new_authors_list = TextNormalizer.parse_author_list(new_authors_list)
+    
+    # Strip DBLP disambiguation IDs from new authors
+    new_authors_list = [TextNormalizer.strip_dblp_disambiguation_id(str(a)) for a in new_authors_list]
+    
+    # Also check if the EXISTING bib authors have DBLP disambiguation IDs baked in
+    # (e.g., the bib file itself contains "T. T. 0019" as an author name)
+    for raw_auth in current_authors_raw:
+        if TextNormalizer.has_dblp_disambiguation_id(raw_auth.strip()):
+            changes.append(f"⚠ DBLP disambiguation ID detected in author: '{raw_auth.strip()}'")
         
-    # Simplify comparison by ignoring spaces/case
-    def norm(s): return s.lower().replace(" ", "").replace(",", "")
-    if new_author_str and norm(new_author_str) != norm(entry.author):
+    final_authors = []
+    
+    for new_auth in new_authors_list:
+        new_auth_str = str(new_auth).strip()
+        new_auth_norm = TextNormalizer.normalize_author_name(new_auth_str)
+        
+        # Try to find a match in the existing list
+        match_found = False
+        for i, old_norm in enumerate(current_authors_norm):
+            if old_norm == new_auth_norm:
+                # Found a match! Use the OLD format
+                final_authors.append(current_authors_raw[i].strip())
+                match_found = True
+                break
+        
+        if not match_found:
+            # New author, use the new string
+            final_authors.append(new_auth_str)
+            
+    # Reconstruct the string
+    new_author_str = " and ".join(final_authors)
+    
+    # Check if the result is effectively different from the original full string
+    # (ignoring whitespace differences in the join)
+    def simple_norm(s): return s.lower().replace(" ", "").strip()
+    
+    if simple_norm(new_author_str) != simple_norm(entry.author):
+         old_auth = (entry.author[:50] + '...') if len(entry.author) > 50 else entry.author
+         new_auth_disp = (new_author_str[:50] + '...') if len(new_author_str) > 50 else new_author_str
+         changes.append(f"Author: {old_auth} -> {new_auth_disp}")
          entry.author = new_author_str
-         changed = True
          
     # Optional fields (doi, journal, etc.) - only add if missing or clearly better?
     # For now, stick to core fields fixes to be safe, plus DOI/URL if available
     
     if hasattr(data, 'doi') and data.doi and not entry.doi:
+        changes.append(f"DOI: [Added] {data.doi}")
         entry.doi = data.doi
-        changed = True
 
-    return changed
+    return changes
 
 
 def validate_entry(entry, workflow, fetchers, comparator):
-    """Validate a single entry against configured data sources."""
+    """Validate a single entry against configured data sources. Returns (best_result, all_results)."""
     from src.utils import TextNormalizer
     
     results = []
@@ -255,7 +395,16 @@ def validate_entry(entry, workflow, fetchers, comparator):
         
         elif step.name == "crossref_doi" and entry.doi:
             data = fetchers['crossref'].search_by_doi(entry.doi)
-            if data: result = comparator.compare(entry, data, "crossref")
+            if data:
+                # DOI cross-validation: check if the DOI actually resolves to this paper
+                from src.sanitizer import BibSanitizer
+                doi_fixes = BibSanitizer().check_doi_title_match(entry, data)
+                if doi_fixes:
+                    # DOI points to a different work — skip this result
+                    # The fixes have already cleared the bad DOI from the entry
+                    result = None
+                else:
+                    result = comparator.compare(entry, data, "crossref")
         
         elif step.name == "semantic_scholar" and entry.title:
             data = fetchers['semantic'].fetch_by_doi(entry.doi) if entry.doi else None
@@ -297,13 +446,16 @@ def validate_entry(entry, workflow, fetchers, comparator):
         
         if result:
             results.append(result)
-            if result.is_match:
-                return result
     
     if results:
-        return max(results, key=lambda r: r.confidence)
+        best = max(results, key=lambda r: r.confidence)
+        return best, results
     
-    return comparator.create_unable_result(entry, "Not found in any data source")
+    # No results
+    return comparator.create_unable_result(entry, "Not found in any data source"), []
+
+
+
 
 
 if __name__ == "__main__":

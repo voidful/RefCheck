@@ -112,9 +112,18 @@ class CrossRefFetcher(BaseFetcher):
 class DBLPFetcher(BaseFetcher):
     """Fetches from DBLP."""
     API_BASE = "https://dblp.org/search/publ/api"
+    
+    # DBLP disambiguation ID: 4-digit suffix appended to author names
+    # e.g. "Tian Tan 0019", "Wei Li 0119"
+    _DISAMBIG_RE = re.compile(r'\s+\d{4}\s*$')
 
     def __init__(self):
         self._last_req = 0.0
+
+    @staticmethod
+    def _strip_disambig(name: str) -> str:
+        """Strip DBLP disambiguation suffix from author name."""
+        return DBLPFetcher._DISAMBIG_RE.sub('', name).strip()
 
     def search_by_title(self, title: str) -> Optional[FetchResult]:
         self._last_req = self._rate_limit(1.0, self._last_req)
@@ -124,8 +133,8 @@ class DBLPFetcher(BaseFetcher):
             if hits:
                 info = hits[0]['info']
                 authors = info.get('authors', {}).get('author', [])
-                if isinstance(authors, dict): authors = [authors.get('text', '')]
-                elif isinstance(authors, list): authors = [a.get('text', '') for a in authors]
+                if isinstance(authors, dict): authors = [self._strip_disambig(authors.get('text', ''))]
+                elif isinstance(authors, list): authors = [self._strip_disambig(a.get('text', '')) for a in authors]
                 return FetchResult(info.get('title', '').rstrip('.'), authors, info.get('year', ''), info.get('doi', ''), info.get('url', ''), "dblp")
         except Exception: pass
         return None
