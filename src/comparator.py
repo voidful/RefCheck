@@ -1,11 +1,69 @@
 """
 Metadata comparison between bib entries and fetched metadata.
 """
+from datetime import datetime
 from dataclasses import dataclass
-from typing import Optional, List, Union, Any
+from typing import Optional, List, Union, Any, Tuple
 
 from .parser import BibEntry
 from .utils import TextNormalizer
+
+CURRENT_YEAR = datetime.now().year
+
+# Year source priority: lower number = more trustworthy
+YEAR_SOURCE_PRIORITY = {
+    "crossref":          0,   # DOI-verified, most accurate
+    "dblp":              1,   # Conference proceedings
+    "openalex":          2,
+    "semantic_scholar":   3,
+    "arxiv_journal_ref": 4,   # arXiv's journal_ref field
+    "scholar":           5,
+    "arxiv":             99,  # arXiv submission date — last resort
+}
+
+
+def resolve_year(candidates: list, bib_year: str = "") -> Tuple[Optional[str], Optional[str]]:
+    """
+    Pick the best year across all candidate results using source priority.
+    Conference/journal year always beats arXiv submission year.
+    Never returns a future year.
+    
+    Args:
+        candidates: list of ComparisonResult objects
+        bib_year: the current bib entry year (fallback)
+    Returns:
+        (best_year, best_source) or (None, None)
+    """
+    pool = []
+    for cand in candidates:
+        if not cand or not cand.fetched_data:
+            continue
+        source = cand.source
+        fetched_year = str(getattr(cand.fetched_data, 'year', '') or '').strip()
+        
+        if not fetched_year or not fetched_year.isdigit():
+            continue
+        
+        # Check for conference_year from arXiv journal_ref
+        conf_year = str(getattr(cand.fetched_data, 'conference_year', '') or '').strip()
+        if source == "arxiv" and conf_year and conf_year.isdigit():
+            pool.append((YEAR_SOURCE_PRIORITY.get("arxiv_journal_ref", 4), conf_year, "arxiv_journal_ref"))
+        
+        priority = YEAR_SOURCE_PRIORITY.get(source, 50)
+        pool.append((priority, fetched_year, source))
+    
+    if not pool:
+        return None, None
+    
+    pool.sort()
+    
+    # Pick best year that isn't in the future
+    for _, year, source in pool:
+        if int(year) <= CURRENT_YEAR:
+            return year, source
+    
+    # All years are future — return None
+    return None, None
 
 
 @dataclass
@@ -36,9 +94,11 @@ class ComparisonResult:
     issues: list[str]
     source: str
     
-    
     # Raw metadata for auto-fixing
     fetched_data: Any = None
+    
+    # Author initial conflict flag
+    author_initial_conflict: bool = False
     
     @property
     def has_issues(self) -> bool:
@@ -130,6 +190,17 @@ class MetadataComparator:
             (1.0 if year_match else 0.5) * 0.2
         )
         
+        # --- Author Initial Conflict Detection ---
+        author_initial_conflict = self._check_author_initial_conflict(
+            bib_authors, fetched_authors,
+            self.normalizer.parse_author_list(bib_entry.author),
+            fetched_authors_raw
+        )
+        if author_initial_conflict:
+            issues.append("Author initial conflict detected (e.g., first-name initials differ)")
+            # Cap confidence — don't auto-adopt these authors
+            confidence = min(confidence, 0.7)
+        
         return ComparisonResult(
             entry_key=bib_entry.key,
             title_match=title_match,
@@ -147,7 +218,8 @@ class MetadataComparator:
             confidence=confidence,
             issues=issues,
             source=source_name,
-            fetched_data=fetched_data
+            fetched_data=fetched_data,
+            author_initial_conflict=author_initial_conflict
         )
 
     def create_unable_result(self, bib_entry: BibEntry, reason: str = "Unable to fetch metadata") -> ComparisonResult:
@@ -184,15 +256,8 @@ class MetadataComparator:
     
     def _names_match(self, name1: str, name2: str) -> bool:
         """Check if two names match (handles abbreviated names)."""
-        # Normalize
         def split_name(n):
             parts = n.lower().replace('.', '').split()
-            # Handle "Last, First"
-            if len(parts) >= 2 and ',' in n:
-                # If comma is present in original string, assume "Last, First"
-                # But normalize_author_name usually handles this.
-                # Here we assume inputs are already normalized name strings "First Last"
-                pass 
             return parts
 
         words1 = split_name(name1)
@@ -204,7 +269,6 @@ class MetadataComparator:
              return False
              
         # First name check:
-        # If both have first names, they must compatible
         if len(words1) > 1 and len(words2) > 1:
             f1 = words1[0]
             f2 = words2[0]
@@ -217,3 +281,46 @@ class MetadataComparator:
                 if f1 != f2: return False
                 
         return True
+
+    def _check_author_initial_conflict(
+        self,
+        bib_authors_norm: list[str],
+        fetched_authors_norm: list[str],
+        bib_authors_raw: list[str],
+        fetched_authors_raw: list,
+    ) -> bool:
+        """
+        Detect when first-name initials clearly conflict between
+        bib entry and fetched data.
+        
+        e.g., "Y. Zhou" (bib) vs "Henry Zhou" (fetched) → True (Y ≠ H)
+        This prevents blindly overwriting authors with wrong names.
+        """
+        # Compare by position — aligned authors
+        min_len = min(len(bib_authors_norm), len(fetched_authors_norm))
+        if min_len == 0:
+            return False
+
+        for i in range(min_len):
+            bib_parts = bib_authors_norm[i].split()
+            fetched_parts = fetched_authors_norm[i].split()
+            
+            if len(bib_parts) < 2 or len(fetched_parts) < 2:
+                continue
+            
+            # Last name must match to consider this a potential conflict
+            if bib_parts[-1] != fetched_parts[-1]:
+                continue
+            
+            bib_first = bib_parts[0]
+            fetched_first = fetched_parts[0]
+            
+            # Both have first name info (not empty)
+            if not bib_first or not fetched_first:
+                continue
+            
+            # If initials differ, it's a conflict
+            if bib_first[0] != fetched_first[0]:
+                return True
+        
+        return False

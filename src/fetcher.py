@@ -20,6 +20,8 @@ class FetchResult:
     doi: str = ""
     url: str = ""
     source: str = ""
+    conference_year: str = ""   # Year from journal_ref / conference proceedings
+    year_source: str = ""      # Where the year came from
 
     def __post_init__(self):
         if self.authors is None: self.authors = []
@@ -72,7 +74,27 @@ class ArxivFetcher(BaseFetcher):
                 year = pub[:4] if pub else ""
                 doi_elem = entry.find('arxiv:doi', ns)
                 doi = doi_elem.text if doi_elem is not None else ""
-                results.append(FetchResult(title, authors, year, doi, id_txt, "arxiv"))
+                
+                # Extract conference year from journal_ref if available
+                conference_year = ""
+                journal_ref_elem = entry.find('arxiv:journal_ref', ns)
+                if journal_ref_elem is not None and journal_ref_elem.text:
+                    jr_text = journal_ref_elem.text.strip()
+                    year_match = re.search(r'\b(19|20)\d{2}\b', jr_text)
+                    if year_match:
+                        conference_year = year_match.group(0)
+                
+                result = FetchResult(
+                    title=title,
+                    authors=authors,
+                    year=year,
+                    doi=doi,
+                    url=id_txt,
+                    source="arxiv",
+                    conference_year=conference_year,
+                    year_source="arxiv_journal_ref" if conference_year else "arxiv_submission",
+                )
+                results.append(result)
             
             if multiple: return results
             return results[0] if results else None

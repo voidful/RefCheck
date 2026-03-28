@@ -127,6 +127,8 @@ class BibUI:
             "entry_type": ("📋", "Entry Type Correction", "cyan"),
             "title_case": ("🔤", "Title Capitalization Protection", "blue"),
             "doi_mismatch": ("🔗", "DOI Mismatch", "red"),
+            "future_year": ("📅", "Future Year Detection", "magenta"),
+            "field_cleanup": ("🧹", "Junk Field Removal", "dim"),
         }
         
         total_fixes = sum(len(fixes) for fixes in sanitize_fixes.values())

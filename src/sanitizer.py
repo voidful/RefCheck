@@ -6,8 +6,11 @@ detecting and auto-fixing common formatting issues that crawlers
 and copy-paste introduce into .bib files.
 """
 import re
+from datetime import datetime
 from dataclasses import dataclass, field
 from typing import List, Optional, Any
+
+CURRENT_YEAR = datetime.now().year
 
 from .parser import BibEntry
 from .utils import TextNormalizer
@@ -60,6 +63,8 @@ class BibSanitizer:
             fixes.extend(self._check_corporate_authors(entry))
             fixes.extend(self._check_entry_type(entry))
             fixes.extend(self._check_title_capitalization(entry))
+            fixes.extend(self._check_future_year(entry))
+            fixes.extend(self._clean_entry_fields(entry))
             if fixes:
                 all_fixes[entry.key] = fixes
         return all_fixes
@@ -364,3 +369,125 @@ class BibSanitizer:
                 entry.raw_entry['title'] = new_title
 
         return fixes
+
+    # ------------------------------------------------------------------
+    # Check 6: Future Year Detection
+    # ------------------------------------------------------------------
+    def _check_future_year(self, entry: BibEntry) -> List[SanitizeFix]:
+        """
+        Detect entries with year > current year.
+        
+        These are likely arXiv submission dates that will be wrong once
+        the paper is published at a conference. Flag them for forced
+        API lookup so the correct conference year can be found.
+        """
+        fixes = []
+        year_str = str(entry.year).strip()
+        if not year_str or not year_str.isdigit():
+            return fixes
+
+        year = int(year_str)
+
+        if year > CURRENT_YEAR:
+            # Flag the entry for forced API lookup
+            entry._force_api_lookup = True
+            fixes.append(SanitizeFix(
+                entry_key=entry.key,
+                category="future_year",
+                field="year",
+                description=(
+                    f"Future year {year} detected (current: {CURRENT_YEAR}). "
+                    f"Will force API lookup to find correct year."
+                ),
+                old_value=year_str,
+                new_value="",  # Will be resolved by API
+            ))
+        elif year < 1950:
+            fixes.append(SanitizeFix(
+                entry_key=entry.key,
+                category="future_year",
+                field="year",
+                description=f"Suspiciously old year: {year}",
+                old_value=year_str,
+                new_value="",
+            ))
+
+        return fixes
+
+    # ------------------------------------------------------------------
+    # Check 7: Field Cleanup Policy
+    # ------------------------------------------------------------------
+    # Fields to remove per entry type
+    FIELD_REMOVE_POLICY = {
+        "inproceedings": [
+            "address", "month", "abstract",
+            "archiveprefix", "primaryclass",
+            "biburl", "bibsource", "timestamp",
+            "copyright", "issn", "isbn",
+        ],
+        "article": [
+            "address", "month", "abstract",
+            "archiveprefix", "primaryclass",
+            "biburl", "bibsource", "timestamp",
+            "copyright", "issn",
+        ],
+        "misc": [
+            "address", "month", "abstract",
+            "biburl", "bibsource", "timestamp",
+            "copyright",
+        ],
+    }
+
+    def _clean_entry_fields(self, entry: BibEntry) -> List[SanitizeFix]:
+        """
+        Remove junk/noise fields that crawlers often include.
+        These fields add clutter and can cause formatting issues.
+        """
+        fixes = []
+        entry_type = entry.entry_type.lower()
+        to_remove = self.FIELD_REMOVE_POLICY.get(entry_type, [])
+
+        removed_fields = []
+        for field_name in to_remove:
+            # Check in raw_entry (case-insensitive)
+            for raw_key in list(entry.raw_entry.keys()):
+                if raw_key.lower() == field_name.lower() and raw_key not in ('ID', 'ENTRYTYPE'):
+                    del entry.raw_entry[raw_key]
+                    removed_fields.append(raw_key)
+
+        if removed_fields:
+            fixes.append(SanitizeFix(
+                entry_key=entry.key,
+                category="field_cleanup",
+                field="multiple",
+                description=f"Removed junk fields: {', '.join(removed_fields)}",
+                old_value=", ".join(removed_fields),
+                new_value="",
+            ))
+
+        return fixes
+
+    # ------------------------------------------------------------------
+    # Standalone: Duplicate Detection
+    # ------------------------------------------------------------------
+    @staticmethod
+    def find_duplicates(entries: List[BibEntry]) -> dict:
+        """
+        Find entries that share the same normalized title.
+        Returns {normalized_title: [key1, key2, ...]} for duplicates.
+        """
+        import re as _re
+        from collections import defaultdict
+
+        def _norm(t: str) -> str:
+            t = _re.sub(r'\{([^}]*)\}', r'\1', t)
+            t = _re.sub(r'[^\w\s]', ' ', t.lower())
+            return _re.sub(r'\s+', ' ', t).strip()
+
+        title_map = defaultdict(list)
+        for entry in entries:
+            key = _norm(entry.title)
+            if key:
+                title_map[key].append(entry.key)
+
+        return {t: keys for t, keys in title_map.items() if len(keys) > 1}

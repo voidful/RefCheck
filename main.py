@@ -24,8 +24,9 @@ from src.fetcher import (
     ArxivFetcher, CrossRefFetcher, DBLPFetcher,
     SemanticScholarFetcher, OpenAlexFetcher, ScholarFetcher
 )
-from src.comparator import MetadataComparator, EntryReport
+from src.comparator import MetadataComparator, EntryReport, resolve_year, CURRENT_YEAR
 from src.sanitizer import BibSanitizer
+from src.local_db import LocalConferenceDB
 from src.ui import BibUI
 from src.utils import ProgressDisplay, TextNormalizer
 @dataclass
@@ -129,12 +130,46 @@ def run_fix_and_verify(bib_path: Path, workflow):
                 fixed_details[key].append(fix.description)
             fixed_count += 1
     
-    # --- Phase 1: Analysis (Fetch Only) ---
+    # Duplicate detection
+    dupes = sanitizer.find_duplicates(entries)
+    if dupes:
+        print(f"\n⚠ Found {len(dupes)} duplicate title(s):")
+        for title, keys in dupes.items():
+            print(f"  {' / '.join(keys)}")
+        print()
+
+    # --- Phase 0.5: Local DB Lookup ---
+    local_db = LocalConferenceDB()
+    local_db_loaded = local_db.load()
+    
+    api_needed_entries = entries  # Default: all entries need API
+    if local_db_loaded:
+        api_needed_entries = []
+        local_matched_count = 0
+        for entry in entries:
+            official = local_db.lookup(entry.title)
+            if official:
+                # Apply local DB fix
+                changes = apply_local_fix(entry, official)
+                if changes:
+                    local_matched_count += 1
+                    if entry.key not in fixed_details:
+                        fixed_details[entry.key] = []
+                    fixed_details[entry.key].extend(changes)
+                    fixed_count += 1
+            else:
+                api_needed_entries.append(entry)
+        
+        if local_matched_count > 0:
+            print(f"  📚 Local DB matched: {local_matched_count}, API needed: {len(api_needed_entries)}")
+            bib_parser.save_entries(str(bib_path), entries)
+    
+    # --- Phase 1: Analysis (API Fetch) ---
     analysis_results = []
     
-    with progress.progress_context(len(entries), "Analyzing Entries") as prog:
-        with ThreadPoolExecutor(max_workers=min(10, len(entries))) as executor:
-            futures = {executor.submit(validate_entry, e, workflow, fetchers, comparator): e for e in entries}
+    with progress.progress_context(len(api_needed_entries), "Analyzing Entries") as prog:
+        with ThreadPoolExecutor(max_workers=min(10, max(1, len(api_needed_entries)))) as executor:
+            futures = {executor.submit(validate_entry, e, workflow, fetchers, comparator): e for e in api_needed_entries}
             
             for future in as_completed(futures):
                 entry = futures[future]
@@ -159,9 +194,12 @@ def run_fix_and_verify(bib_path: Path, workflow):
         if not best_result: 
             ok_entries.append(entry)
             continue
-            
-        if best_result.confidence > 0.85 and best_result.fetched_data:
-            to_fix.append((entry, best_result))
+        
+        # Entries flagged for forced API lookup (e.g., future year) always go to to_fix
+        if getattr(entry, '_force_api_lookup', False) and best_result.fetched_data:
+            to_fix.append((entry, best_result, candidates))
+        elif best_result.confidence > 0.85 and best_result.fetched_data:
+            to_fix.append((entry, best_result, candidates))
         elif best_result.is_match:
             ok_entries.append(entry)
         elif candidates:
@@ -183,8 +221,8 @@ def run_fix_and_verify(bib_path: Path, workflow):
     updated_entries.extend(ok_entries)
     
     # Process Fixes
-    for entry, best_result in to_fix:
-        changes = apply_fix(entry, best_result.fetched_data)
+    for entry, best_result, candidates in to_fix:
+        changes = apply_fix(entry, best_result.fetched_data, all_candidates=candidates)
         if changes:
              fixed_count += 1
              fixed_details[entry.key] = changes
@@ -297,8 +335,50 @@ def run_fix_and_verify(bib_path: Path, workflow):
     ui.show_final_report(total, verified, issues, not_found, reports, fixed_count, fixed_details, removed_details)
     print("")
 
+def apply_local_fix(entry, official) -> list:
+    """
+    Apply fixes from local conference DB (ground truth).
+    Only updates year, booktitle, and entry type — not authors or title,
+    since DBLP data for those may have different formatting conventions.
+    """
+    changes = []
+    
+    # Year: conference year is ground truth
+    if official.year and official.year != entry.year:
+        year_int = int(official.year) if official.year.isdigit() else 0
+        if 1950 <= year_int <= CURRENT_YEAR:
+            changes.append(f"Year: {entry.year} -> {official.year} [local_db]")
+            entry.year = official.year
+    
+    # Entry type upgrade: misc/article → inproceedings if booktitle exists
+    if official.booktitle and entry.entry_type.lower() in ('misc', 'article'):
+        old_type = entry.entry_type
+        entry.entry_type = 'inproceedings'
+        if 'ENTRYTYPE' in entry.raw_entry:
+            entry.raw_entry['ENTRYTYPE'] = 'inproceedings'
+        # Clear journal if it was arXiv
+        if entry.journal and 'arxiv' in entry.journal.lower():
+            entry.journal = ""
+            if 'journal' in entry.raw_entry:
+                del entry.raw_entry['journal']
+        changes.append(f"Type: @{old_type} → @inproceedings [local_db]")
+    
+    # Booktitle: adopt from DB if missing or different
+    if official.booktitle and not entry.booktitle:
+        entry.booktitle = official.booktitle
+        entry.raw_entry['booktitle'] = official.booktitle
+        changes.append(f"Booktitle: [Added] {official.booktitle[:50]}... [local_db]")
+    
+    # DOI: adopt if missing
+    if official.doi and not entry.doi:
+        entry.doi = official.doi
+        entry.raw_entry['doi'] = official.doi
+        changes.append(f"DOI: [Added] {official.doi} [local_db]")
+    
+    return changes
 
-def apply_fix(entry, data) -> list:
+
+def apply_fix(entry, data, all_candidates=None) -> list:
     """Update entry metadata from fetched data. Returns list of changes strings."""
     changes = []
     
@@ -311,67 +391,86 @@ def apply_fix(entry, data) -> list:
         changes.append(f"Title: {entry.title} -> {new_title}")
         entry.title = new_title
         
-    # Year
-    new_year = clean(getattr(data, 'year', ''))
-    if new_year and new_year != entry.year:
-        changes.append(f"Year: {entry.year} -> {new_year}")
-        entry.year = new_year
+    # Year: Use resolve_year() if we have multiple candidates
+    if all_candidates:
+        best_year, year_src = resolve_year(all_candidates, bib_year=entry.year)
+        if best_year and best_year != entry.year:
+            if int(best_year) > CURRENT_YEAR:
+                changes.append(f"⚠ Skip suspicious future year {best_year} from {year_src}")
+            else:
+                changes.append(f"Year: {entry.year} -> {best_year} [{year_src}]")
+                entry.year = best_year
+    else:
+        # Single candidate fallback
+        new_year = clean(getattr(data, 'year', ''))
+        if new_year and new_year != entry.year:
+            if new_year.isdigit() and int(new_year) > CURRENT_YEAR:
+                changes.append(f"⚠ Skip suspicious future year {new_year}")
+            else:
+                changes.append(f"Year: {entry.year} -> {new_year}")
+                entry.year = new_year
         
     # Author: Smart Merge Strategy
-    # We want to adopt new authors (completeness) but preserve the existing format (e.g. "Last, First")
-    # if the author essentially matches.
-    
-    current_authors_raw = TextNormalizer.parse_author_list(entry.author)
-    current_authors_norm = [TextNormalizer.normalize_author_name(a) for a in current_authors_raw]
-    
-    new_authors_list = getattr(data, 'authors', [])
-    if isinstance(new_authors_list, str):
-        new_authors_list = TextNormalizer.parse_author_list(new_authors_list)
-    
-    # Strip DBLP disambiguation IDs from new authors
-    new_authors_list = [TextNormalizer.strip_dblp_disambiguation_id(str(a)) for a in new_authors_list]
-    
-    # Also check if the EXISTING bib authors have DBLP disambiguation IDs baked in
-    # (e.g., the bib file itself contains "T. T. 0019" as an author name)
-    for raw_auth in current_authors_raw:
-        if TextNormalizer.has_dblp_disambiguation_id(raw_auth.strip()):
-            changes.append(f"⚠ DBLP disambiguation ID detected in author: '{raw_auth.strip()}'")
-        
-    final_authors = []
-    
-    for new_auth in new_authors_list:
-        new_auth_str = str(new_auth).strip()
-        new_auth_norm = TextNormalizer.normalize_author_name(new_auth_str)
-        
-        # Try to find a match in the existing list
-        match_found = False
-        for i, old_norm in enumerate(current_authors_norm):
-            if old_norm == new_auth_norm:
-                # Found a match! Use the OLD format
-                final_authors.append(current_authors_raw[i].strip())
-                match_found = True
+    # Check for author initial conflict first
+    has_initial_conflict = False
+    if all_candidates:
+        for cand in all_candidates:
+            if hasattr(cand, 'author_initial_conflict') and cand.author_initial_conflict:
+                has_initial_conflict = True
                 break
+    
+    if has_initial_conflict:
+        # Don't overwrite authors when initials conflict
+        changes.append(f"⚠ Author initial conflict detected — preserving bib authors")
+    else:
+        # Normal author merge logic
+        current_authors_raw = TextNormalizer.parse_author_list(entry.author)
+        current_authors_norm = [TextNormalizer.normalize_author_name(a) for a in current_authors_raw]
         
-        if not match_found:
-            # New author, use the new string
-            final_authors.append(new_auth_str)
+        new_authors_list = getattr(data, 'authors', [])
+        if isinstance(new_authors_list, str):
+            new_authors_list = TextNormalizer.parse_author_list(new_authors_list)
+        
+        # Strip DBLP disambiguation IDs from new authors
+        new_authors_list = [TextNormalizer.strip_dblp_disambiguation_id(str(a)) for a in new_authors_list]
+        
+        # Also check if the EXISTING bib authors have DBLP disambiguation IDs baked in
+        for raw_auth in current_authors_raw:
+            if TextNormalizer.has_dblp_disambiguation_id(raw_auth.strip()):
+                changes.append(f"⚠ DBLP disambiguation ID detected in author: '{raw_auth.strip()}'")
             
-    # Reconstruct the string
-    new_author_str = " and ".join(final_authors)
-    
-    # Check if the result is effectively different from the original full string
-    # (ignoring whitespace differences in the join)
-    def simple_norm(s): return s.lower().replace(" ", "").strip()
-    
-    if simple_norm(new_author_str) != simple_norm(entry.author):
-         old_auth = (entry.author[:50] + '...') if len(entry.author) > 50 else entry.author
-         new_auth_disp = (new_author_str[:50] + '...') if len(new_author_str) > 50 else new_author_str
-         changes.append(f"Author: {old_auth} -> {new_auth_disp}")
-         entry.author = new_author_str
+        final_authors = []
+        
+        for new_auth in new_authors_list:
+            new_auth_str = str(new_auth).strip()
+            new_auth_norm = TextNormalizer.normalize_author_name(new_auth_str)
+            
+            # Try to find a match in the existing list
+            match_found = False
+            for i, old_norm in enumerate(current_authors_norm):
+                if old_norm == new_auth_norm:
+                    # Found a match! Use the OLD format
+                    final_authors.append(current_authors_raw[i].strip())
+                    match_found = True
+                    break
+            
+            if not match_found:
+                # New author, use the new string
+                final_authors.append(new_auth_str)
+                
+        # Reconstruct the string
+        new_author_str = " and ".join(final_authors)
+        
+        # Check if the result is effectively different from the original full string
+        def simple_norm(s): return s.lower().replace(" ", "").strip()
+        
+        if simple_norm(new_author_str) != simple_norm(entry.author):
+             old_auth = (entry.author[:50] + '...') if len(entry.author) > 50 else entry.author
+             new_auth_disp = (new_author_str[:50] + '...') if len(new_author_str) > 50 else new_author_str
+             changes.append(f"Author: {old_auth} -> {new_auth_disp}")
+             entry.author = new_author_str
          
-    # Optional fields (doi, journal, etc.) - only add if missing or clearly better?
-    # For now, stick to core fields fixes to be safe, plus DOI/URL if available
-    
+    # Optional fields (doi, journal, etc.)
     if hasattr(data, 'doi') and data.doi and not entry.doi:
         changes.append(f"DOI: [Added] {data.doi}")
         entry.doi = data.doi
