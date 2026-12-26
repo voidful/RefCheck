@@ -1,7 +1,11 @@
 """
 Unified metadata fetchers for BibGuard.
 """
+from __future__ import annotations
+
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 import time
 import random
 import requests
@@ -29,8 +33,27 @@ class FetchResult:
             # Simple split if string provided
             self.authors = [a.strip() for a in re.split(r',| and ', self.authors) if a.strip()]
 
+_failed_sources = ContextVar("failed_sources", default=None)
+
+
+@contextmanager
+def track_failures():
+    """Separate service failures from empty results, including concurrent lookups."""
+    failures = set()
+    token = _failed_sources.set(failures)
+    try:
+        yield failures
+    finally:
+        _failed_sources.reset(token)
+
+
 class BaseFetcher:
     """Base class for fetchers."""
+    def _unavailable(self):
+        failures = _failed_sources.get()
+        if failures is not None:
+            failures.add(type(self).__name__.removesuffix("Fetcher"))
+
     def _rate_limit(self, delay: float, last_time: float) -> float:
         elapsed = time.time() - last_time
         if elapsed < delay:
@@ -39,7 +62,7 @@ class BaseFetcher:
 
 class ArxivFetcher(BaseFetcher):
     """Fetches metadata from arXiv API."""
-    API_BASE = "http://export.arxiv.org/api/query"
+    API_BASE = "https://export.arxiv.org/api/query"
     
     def __init__(self):
         self._last_req = 0.0
@@ -49,26 +72,36 @@ class ArxivFetcher(BaseFetcher):
         clean_id = re.sub(r'^arXiv:', '', arxiv_id, flags=re.IGNORECASE).strip()
         try:
             resp = requests.get(self.API_BASE, params={'id_list': clean_id, 'max_results': 1}, timeout=30)
+            resp.raise_for_status()
             return self._parse(resp.text)
-        except Exception: return None
+        except Exception:
+            self._unavailable()
+            return None
 
     def search_by_title(self, title: str) -> list[FetchResult]:
         self._last_req = self._rate_limit(3.0, self._last_req)
         clean = re.sub(r'[^\w\s]', ' ', title).strip()
         try:
             resp = requests.get(self.API_BASE, params={'search_query': f'ti:"{clean}"', 'max_results': 3}, timeout=30)
+            resp.raise_for_status()
             return self._parse(resp.text, multiple=True)
-        except Exception: return []
+        except Exception:
+            self._unavailable()
+            return []
 
     def _parse(self, xml: str, multiple=False) -> Optional[FetchResult] | list[FetchResult]:
         try:
             root = ET.fromstring(xml)
             ns = {'atom': 'http://www.w3.org/2005/Atom', 'arxiv': 'http://arxiv.org/schemas/atom'}
+            if root.tag != "{http://www.w3.org/2005/Atom}feed":
+                raise ValueError("Unexpected arXiv response")
             entries = root.findall('atom:entry', ns)
             results = []
             for entry in entries:
                 id_txt = entry.find('atom:id', ns).text
                 title = entry.find('atom:title', ns).text.strip()
+                if title == 'Error' and '/api/errors' in id_txt:
+                    raise ValueError("arXiv error response")
                 authors = [a.find('atom:name', ns).text for a in entry.findall('atom:author', ns)]
                 pub = entry.find('atom:published', ns).text
                 year = pub[:4] if pub else ""
@@ -99,6 +132,7 @@ class ArxivFetcher(BaseFetcher):
             if multiple: return results
             return results[0] if results else None
         except Exception:
+            self._unavailable()
             return [] if multiple else None
 
 class CrossRefFetcher(BaseFetcher):
@@ -113,22 +147,34 @@ class CrossRefFetcher(BaseFetcher):
         self._last_req = self._rate_limit(0.2, self._last_req)
         try:
             resp = requests.get(self.API_BASE, params={'query.bibliographic': title, 'rows': 1}, headers=self.headers, timeout=10)
+            resp.raise_for_status()
             data = resp.json()['message']['items']
             if data: return self._parse(data[0])
-        except Exception: pass
+        except Exception:
+            self._unavailable()
         return None
     
     def search_by_doi(self, doi: str) -> Optional[FetchResult]:
         self._last_req = self._rate_limit(0.2, self._last_req)
         try:
             resp = requests.get(f"{self.API_BASE}/{quote(doi)}", headers=self.headers, timeout=10)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
             return self._parse(resp.json()['message'])
-        except Exception: return None
+        except Exception:
+            self._unavailable()
+            return None
 
     def _parse(self, item: dict) -> FetchResult:
-        title = item.get('title', [''])[0]
+        title = item['title'][0]
         authors = [f"{a.get('given','')} {a.get('family','')}".strip() for a in item.get('author', [])]
-        year = str(item.get('published-print', {}).get('date-parts', [[None]])[0][0] or "")
+        year = ""
+        for field in ("published-print", "published", "issued", "published-online"):
+            dates = (item.get(field) or {}).get("date-parts")
+            if dates and dates[0] and dates[0][0]:
+                year = str(dates[0][0])
+                break
         return FetchResult(title, authors, year, item.get('DOI', ''), item.get('URL', ''), "crossref")
 
 class DBLPFetcher(BaseFetcher):
@@ -151,14 +197,16 @@ class DBLPFetcher(BaseFetcher):
         self._last_req = self._rate_limit(1.0, self._last_req)
         try:
             resp = requests.get(self.API_BASE, params={'q': title, 'format': 'json', 'h': 1}, timeout=10)
-            hits = resp.json().get('result', {}).get('hits', {}).get('hit', [])
+            resp.raise_for_status()
+            hits = resp.json()['result']['hits'].get('hit', [])
             if hits:
                 info = hits[0]['info']
                 authors = info.get('authors', {}).get('author', [])
                 if isinstance(authors, dict): authors = [self._strip_disambig(authors.get('text', ''))]
                 elif isinstance(authors, list): authors = [self._strip_disambig(a.get('text', '')) for a in authors]
                 return FetchResult(info.get('title', '').rstrip('.'), authors, info.get('year', ''), info.get('doi', ''), info.get('url', ''), "dblp")
-        except Exception: pass
+        except Exception:
+            self._unavailable()
         return None
 
 class SemanticScholarFetcher(BaseFetcher):
@@ -169,22 +217,32 @@ class SemanticScholarFetcher(BaseFetcher):
         self._last_req = 0.0
 
     def search_by_title(self, title: str) -> Optional[FetchResult]:
-        return self._fetch(f"{self.API_BASE}/search", {'query': title, 'limit': 1, 'fields': 'title,authors,year,doi,url'})
+        return self._fetch(f"{self.API_BASE}/search", {'query': title, 'limit': 1, 'fields': 'title,authors,year,externalIds,url'})
 
     def fetch_by_doi(self, doi: str) -> Optional[FetchResult]:
-        return self._fetch(f"{self.API_BASE}/DOI:{doi}", {'fields': 'title,authors,year,doi,url'})
+        return self._fetch(f"{self.API_BASE}/DOI:{doi}", {'fields': 'title,authors,year,externalIds,url'})
 
     def _fetch(self, url, params) -> Optional[FetchResult]:
         self._last_req = self._rate_limit(2.0, self._last_req)
         try:
             resp = requests.get(url, params=params, timeout=10)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
             data = resp.json()
-            if 'data' in data and data['data']: data = data['data'][0] # Handle search result
-            if 'error' in data: return None
+            if 'data' in data:
+                if not data['data']:
+                    return None
+                data = data['data'][0]
+            if 'error' in data or not data.get('title'):
+                self._unavailable()
+                return None
             
             authors = [a['name'] for a in data.get('authors', [])]
-            return FetchResult(data.get('title', ''), authors, str(data.get('year', '')), data.get('doi', ''), data.get('url', ''), "semantic_scholar")
-        except Exception: return None
+            return FetchResult(data.get('title', ''), authors, str(data.get('year') or ''), (data.get('externalIds') or {}).get('DOI', ''), data.get('url', ''), "semantic_scholar")
+        except Exception:
+            self._unavailable()
+            return None
 
 class OpenAlexFetcher(BaseFetcher):
     """Fetches from OpenAlex."""
@@ -197,22 +255,30 @@ class OpenAlexFetcher(BaseFetcher):
         self._last_req = self._rate_limit(0.2, self._last_req)
         try:
             resp = requests.get(self.API_BASE, params={'search': title, 'per-page': 1}, timeout=10)
-            data = resp.json().get('results', [])
+            resp.raise_for_status()
+            data = resp.json()['results']
             if data: return self._parse(data[0])
-        except Exception: pass
+        except Exception:
+            self._unavailable()
         return None
 
     def fetch_by_doi(self, doi: str) -> Optional[FetchResult]:
         self._last_req = self._rate_limit(0.2, self._last_req)
         try:
             resp = requests.get(f"{self.API_BASE}/https://doi.org/{doi}", timeout=10)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
             return self._parse(resp.json())
-        except Exception: return None
+        except Exception:
+            self._unavailable()
+            return None
 
     def _parse(self, data: dict) -> FetchResult:
         authors = [a['author']['display_name'] for a in data.get('authorships', [])]
-        doi = data.get('doi', '').replace('https://doi.org/', '')
-        return FetchResult(data.get('title', ''), authors, str(data.get('publication_year', '')), doi, data.get('id', ''), "openalex")
+        doi = (data.get('doi') or '').replace('https://doi.org/', '')
+        return FetchResult(data.get('title') or data['display_name'], authors,
+                           str(data.get('publication_year') or ''), doi, data.get('id', ''), "openalex")
 
 class ScholarFetcher(BaseFetcher):
     """Google Scholar Scraper (Fallback)."""
@@ -224,16 +290,22 @@ class ScholarFetcher(BaseFetcher):
         self._blocked = False
 
     def search_by_title(self, title: str) -> Optional[FetchResult]:
-        if self._blocked: return None
+        if self._blocked:
+            self._unavailable()
+            return None
         self._last_req = self._rate_limit(5.0 + random.random() * 3, self._last_req) # Polite delay
         try:
             headers = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
             resp = self._session.get(self.SEARCH_URL, params={'q': f'"{title}"', 'hl': 'en', 'num': 1}, headers=headers, timeout=30)
             if resp.status_code == 429 or 'unusual traffic' in resp.text:
                 self._blocked = True
+                self._unavailable()
                 return None
+            resp.raise_for_status()
             return self._parse(resp.text)
-        except Exception: return None
+        except Exception:
+            self._unavailable()
+            return None
 
     def _parse(self, html: str) -> Optional[FetchResult]:
         soup = BeautifulSoup(html, 'lxml')

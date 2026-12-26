@@ -20,7 +20,7 @@ class BibUI:
         table.add_row("✅ Correct", str(len(ok_entries)), "Entries match valid metadata")
         table.add_row("🛠️  To Fix", str(len(to_fix)), "[green]High confidence auto-fixes[/green]")
         table.add_row("🔍 Review", str(len(to_review)), "[yellow]Ambiguous or low confidence[/yellow]")
-        table.add_row("🗑️  Remove", str(len(to_remove)), "[red]No metadata found (Hallucinations)[/red]")
+        table.add_row("❔ Unverified", str(len(to_remove)), "[red]Missing metadata. Keep for review.[/red]")
         
         self.console.print(table)
         

@@ -397,7 +397,7 @@ class BibSanitizer:
                 field="year",
                 description=(
                     f"Future year {year} detected (current: {CURRENT_YEAR}). "
-                    f"Will force API lookup to find correct year."
+                    f"Confirm the publication year before submission."
                 ),
                 old_value=year_str,
                 new_value="",  # Will be resolved by API

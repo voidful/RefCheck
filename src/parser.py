@@ -80,7 +80,7 @@ class BibParser:
     
     def parse_content(self, content: str) -> list[BibEntry]:
         """Parse bib content string."""
-        parser = BibTexParser(common_strings=True)
+        parser = BibTexParser(common_strings=True, ignore_nonstandard_types=False)
         parser.customization = convert_to_unicode
         
         try:

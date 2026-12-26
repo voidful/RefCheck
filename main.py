@@ -1,34 +1,24 @@
 #!/usr/bin/env python3
-"""
-BibGuard - Citation Hallucination Detector
-
-Validates bibliography entries against multiple academic data sources:
-arXiv, CrossRef, DBLP, Semantic Scholar, OpenAlex, and Google Scholar
-
-Usage:
-    python main.py --bib references.bib
-    python main.py --bib references.bib --output report.md
-"""
+"""RefCheck — review citations without rewriting the supplied bibliography."""
 import argparse
-import sys
 from pathlib import Path
-from datetime import datetime
 from dataclasses import dataclass, field
-from typing import List, Optional
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import threading
+from typing import List
+from concurrent.futures import ThreadPoolExecutor
 import copy
 
-from src.parser import BibParser
+from src.review import Review, check_paths, corrected_copy, load_entries, render_report, write_new
 from src.fetcher import (
-    ArxivFetcher, CrossRefFetcher, DBLPFetcher,
+    ArxivFetcher, CrossRefFetcher, DBLPFetcher, FetchResult, track_failures,
     SemanticScholarFetcher, OpenAlexFetcher, ScholarFetcher
 )
-from src.comparator import MetadataComparator, EntryReport, resolve_year, CURRENT_YEAR
+from src.comparator import MetadataComparator, resolve_year, CURRENT_YEAR
 from src.sanitizer import BibSanitizer
 from src.local_db import LocalConferenceDB
 from src.ui import BibUI
-from src.utils import ProgressDisplay, TextNormalizer
+from src.utils import TextNormalizer
+
+
 @dataclass
 class WorkflowStep:
     name: str
@@ -55,295 +45,171 @@ def get_default_workflow() -> WorkflowConfig:
     ])
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="BibGuard: Citation Fixer & Validator",
-        formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    
-    parser.add_argument("--bib", "-b", required=True, help="Path to .bib file")
-    parser.add_argument("--output", "-o", help="Output report path (optional)")
-    
+    parser = argparse.ArgumentParser(description="Check BibTeX entries without changing the input.")
+    parser.add_argument("--bib", "-b", required=True, type=Path, help="Source .bib file (read only)")
+    parser.add_argument("--output", "-o", type=Path, help="New report path (Markdown, or JSON for .json)")
+    parser.add_argument("--offline", action="store_true", help="Only check formatting and the bundled DBLP index")
+    parser.add_argument("--write-bib", type=Path, help="Write proposed changes to a separate, new .bib file")
+    parser.add_argument("--interactive", action="store_true", help="Choose uncertain online matches for --write-bib")
     args = parser.parse_args()
-    
-    bib_path = Path(args.bib)
-    if not bib_path.exists():
-        print(f"Error: Bib file not found: {args.bib}")
-        sys.exit(1)
-    
-    workflow = get_default_workflow()
-    
+    if args.output and args.output.suffix.lower() == ".bib":
+        parser.error("--output writes reports. Use --write-bib for a corrected .bib copy.")
+    if args.interactive and (not args.write_bib or args.offline):
+        parser.error("--interactive requires --write-bib and online mode")
     try:
-        run_fix_and_verify(bib_path, workflow)
-    except KeyboardInterrupt:
-        print("\nCancelled")
-        sys.exit(130)
+        run_fix_and_verify(args.bib, get_default_workflow(), offline=args.offline,
+                           output=args.output, write_bib=args.write_bib, interactive=args.interactive)
+    except (KeyboardInterrupt, EOFError):
+        parser.exit(130, "Cancelled. Input unchanged.\n")
+    except (OSError, ValueError) as exc:
+        parser.exit(2, f"RefCheck: {exc}\n")
 
 
-def run_fix_and_verify(bib_path: Path, workflow):
-    """Run validation, auto-fix issues, and verify."""
-    progress = ProgressDisplay()
-    bib_parser = BibParser()
-    ui = BibUI()
-    
-    print(f"📚 BibGuard - Auto-Fix & Verify")
-    print(f"   Target: {bib_path}\n")
-    
-    # --- Pass 1: Validate & Fix ---
-    entries = bib_parser.parse_file(str(bib_path))
-    if not entries:
-        print("No entries found")
-        return
-
-    print(f"Found {len(entries)} entries. Running validation and auto-fix...\n")
-    
-    # Initialize components
-    fetchers = {
-        'arxiv': ArxivFetcher(),
-        'crossref': CrossRefFetcher(),
-        'scholar': ScholarFetcher(),
-        'semantic': SemanticScholarFetcher(),
-        'openalex': OpenAlexFetcher(),
-        'dblp': DBLPFetcher(),
+def create_fetchers():
+    return {
+        "arxiv": ArxivFetcher(), "crossref": CrossRefFetcher(),
+        "semantic": SemanticScholarFetcher(), "openalex": OpenAlexFetcher(),
+        "dblp": DBLPFetcher(), "scholar": ScholarFetcher(),
     }
-    comparator = MetadataComparator()
-    sanitizer = BibSanitizer()
-    
-    fixed_count = 0
-    updated_entries = []
-    fixed_details = {} # Key: entry_key, Value: list of changes
-    removed_details = [] # List of (entry_key, reason)
-    manual_review_queue = [] # List of (entry, best_result, candidates)
-    
-    # --- Phase 0: Sanitize (Offline Checks) ---
-    print("🧹 Running formatting sanity checks...")
-    sanitize_fixes = sanitizer.sanitize_all(entries)
-    ui.show_sanitize_report(sanitize_fixes)
-    
-    # If sanitization made changes, save immediately so Phase 1 works on clean data
-    if sanitize_fixes:
-        bib_parser.save_entries(str(bib_path), entries)
-        # Merge sanitize fixes into fixed_details for the final report
-        for key, fixes in sanitize_fixes.items():
-            if key not in fixed_details:
-                fixed_details[key] = []
-            for fix in fixes:
-                fixed_details[key].append(fix.description)
-            fixed_count += 1
-    
-    # Duplicate detection
-    dupes = sanitizer.find_duplicates(entries)
-    if dupes:
-        print(f"\n⚠ Found {len(dupes)} duplicate title(s):")
-        for title, keys in dupes.items():
-            print(f"  {' / '.join(keys)}")
-        print()
 
-    # --- Phase 0.5: Local DB Lookup ---
-    local_db = LocalConferenceDB()
-    local_db_loaded = local_db.load()
-    
-    api_needed_entries = entries  # Default: all entries need API
-    if local_db_loaded:
-        api_needed_entries = []
-        local_matched_count = 0
-        for entry in entries:
-            official = local_db.lookup(entry.title)
-            if official:
-                # Apply local DB fix
-                changes = apply_local_fix(entry, official)
-                if changes:
-                    local_matched_count += 1
-                    if entry.key not in fixed_details:
-                        fixed_details[entry.key] = []
-                    fixed_details[entry.key].extend(changes)
-                    fixed_count += 1
-            else:
-                api_needed_entries.append(entry)
-        
-        if local_matched_count > 0:
-            print(f"  📚 Local DB matched: {local_matched_count}, API needed: {len(api_needed_entries)}")
-            bib_parser.save_entries(str(bib_path), entries)
-    
-    # --- Phase 1: Analysis (API Fetch) ---
-    analysis_results = []
-    
-    with progress.progress_context(len(api_needed_entries), "Analyzing Entries") as prog:
-        with ThreadPoolExecutor(max_workers=min(10, max(1, len(api_needed_entries)))) as executor:
-            futures = {executor.submit(validate_entry, e, workflow, fetchers, comparator): e for e in api_needed_entries}
-            
-            for future in as_completed(futures):
-                entry = futures[future]
-                try:
-                    best_result, candidates = future.result()
-                    analysis_results.append((entry, best_result, candidates))
-                    prog.update(entry.key, "Analyzed", 1)
-                except Exception as e:
-                    prog.mark_error()
-                    prog.update(entry.key, "Failed", 1)
-                    # Keep valid entry even if fetch failed
-                    analysis_results.append((entry, None, []))
 
-    # --- Phase 2: Meaningful Report ---
-    # Categorize results
-    to_fix = []
-    to_review = []
-    to_remove = []
-    ok_entries = []
-    
-    for entry, best_result, candidates in analysis_results:
-        if not best_result: 
-            ok_entries.append(entry)
-            continue
-        
-        # Entries flagged for forced API lookup (e.g., future year) always go to to_fix
-        if getattr(entry, '_force_api_lookup', False) and best_result.fetched_data:
-            to_fix.append((entry, best_result, candidates))
-        elif best_result.confidence > 0.85 and best_result.fetched_data:
-            to_fix.append((entry, best_result, candidates))
-        elif best_result.is_match:
-            ok_entries.append(entry)
-        elif candidates:
-            to_review.append((entry, best_result, candidates))
+def choose_candidate(entry, candidates):
+    BibUI().show_manual_review(entry, candidates[0], candidates, apply_fix)
+    while True:
+        choice = input("Select a candidate number, [s]kip, or [q]uit without writing: ").strip().lower()
+        if choice in ("", "s"):
+            return None
+        if choice == "q":
+            raise KeyboardInterrupt
+        if choice.isdigit() and 1 <= int(choice) <= len(candidates):
+            return candidates[int(choice) - 1]
+
+
+def same_doi(left, right):
+    def normalize(value):
+        return str(value).strip().lower().removeprefix("https://doi.org/")
+    return not left or not right or normalize(left) == normalize(right)
+
+
+def check_one(entry, workflow, local, fetchers, comparator, interactive):
+    review = Review(entry.key, entry.title)
+    for field in ("title", "author", "year"):
+        if not getattr(entry, field).strip():
+            review.issues.append(f"Missing {field}")
+    # Sanitizer rules can remove user fields. Show suggestions without applying them.
+    fixes = BibSanitizer().sanitize_all([copy.deepcopy(entry)]).get(entry.key, [])
+    review.issues.extend("Formatting suggestion: " + f.description for f in fixes)
+    if not entry.title and not entry.doi and not entry.arxiv_id:
+        review.status = "review"
+        return review
+
+    official = local.lookup(entry.title) if entry.title and local.is_loaded else None
+    if official:
+        review.source = "DBLP local " + official.source_file
+        data = FetchResult(title=official.title, authors=TextNormalizer.parse_author_list(" ".join(official.author.split())),
+                           year=official.year, doi=official.doi)
+        comparison = comparator.compare(entry, data, "local_db")
+        review.issues.extend(comparison.issues)
+        if not same_doi(entry.doi, official.doi):
+            review.issues.append("DOI differs from local record")
+            review.status = "review"
+        elif not entry.author or not comparison.author_match or comparison.author_initial_conflict:
+            review.status = "review"
         else:
-            to_remove.append(entry)
-            
-    # Visualize Analysis Report
-    ui.show_analysis_report(ok_entries, to_fix, to_review, to_remove)
-    
-    if not (to_fix or to_review or to_remove):
-        return
+            review.changes = apply_local_fix(entry, official)
+            review.status = "proposed" if review.changes else "local match"
+        return review
 
-    # --- Phase 3: Apply Fixes ---
-    print(f"\n🚀 Applying fixes...")
-    
-    updated_entries = []
-    # Add OK entries first (preserve order if we cared, but we sort later usually)
-    updated_entries.extend(ok_entries)
-    
-    # Process Fixes
-    for entry, best_result, candidates in to_fix:
-        changes = apply_fix(entry, best_result.fetched_data, all_candidates=candidates)
-        if changes:
-             fixed_count += 1
-             fixed_details[entry.key] = changes
-        updated_entries.append(entry)
-        
-    # Process Removals
-    for entry in to_remove:
-        removed_details.append((entry, "No matching metadata found in any source"))
-        # Do NOT add to updated_entries
-    
-    # Process Reviews (Add to queue)
-    for item in to_review:
-        manual_review_queue.append(item)
-        updated_entries.append(item[0]) # Add tentatively, filter later if removed
+    if not local.is_loaded:
+        review.unavailable.append("DBLP local")
+    if fetchers is None:
+        review.source = "DBLP local"
+        review.status = "unavailable" if review.unavailable else "not in local index"
+        return review
 
+    query = copy.deepcopy(entry)
+    with track_failures() as failures:
+        best, candidates = validate_entry(query, workflow, fetchers, comparator)
+    review.unavailable.extend(sorted(failures))
+    doi_conflict = bool(entry.doi and not query.doi)
+    if doi_conflict:
+        review.issues.append("DOI resolves to a different title. Original DOI retained.")
+    if not candidates:
+        review.status = "review" if doi_conflict else ("unavailable" if failures else "no match")
+        return review
 
-    # --- Interactive Manual Review ---
-    if manual_review_queue:
-        print(f"\n\n🔍 Manual Review Required for {len(manual_review_queue)} entries:")
-        
-        # Sort by key for consistent order
-        manual_review_queue.sort(key=lambda x: x[0].key)
-        
-        entries_to_remove = set()
-        
-        for entry, best_res, candidates in manual_review_queue:
-            ui.show_manual_review(entry, best_res, candidates, apply_fix)
-            
-            while True:
-                choice = input(f"\nSelect [1-{len(candidates)}], (s)kip, (r)emove, or (q)uit: ").strip().lower()
-                
-                if choice == 'q':
-                    print("Exiting manual review.")
-                    # Keep remaining in queue as is (already in updated_entries)
-                    break
-                elif choice == 's':
-                    print("Skipped.")
-                    break
-                elif choice == 'r':
-                    print("Marked for removal.")
-                    entries_to_remove.add(entry.key)
-                    removed_details.append((entry, "Removed by user during manual review"))
-                    break
-                elif choice.isdigit():
-                    idx = int(choice) - 1
-                    if 0 <= idx < len(candidates):
-                        selected = candidates[idx]
-                        changes = apply_fix(entry, selected.fetched_data)
-                        if changes:
-                            fixed_count += 1
-                            if entry.key not in fixed_details: fixed_details[entry.key] = []
-                            fixed_details[entry.key].extend(changes)
-                            print(f"Applied: {', '.join(changes)}")
-                        else:
-                            print("No changes needed for selected source.")
-                        break
-                    else:
-                        print("Invalid selection.")
-                else:
-                    print("Invalid input.")
-            
-            if choice == 'q':
-                break
-        
-        # Filter out removed entries
-        if entries_to_remove:
-            updated_entries = [e for e in updated_entries if e.key not in entries_to_remove]
-
-    # Overwrite file if changes made
-    # Overwrite file if changes made (beyond Phase 0 sanitization)
-    has_phase1_changes = any(k not in sanitize_fixes for k in fixed_details) or removed_details
-    if has_phase1_changes or fixed_count > len(sanitize_fixes):
-        bib_parser.save_entries(str(bib_path), updated_entries)
+    review.source = best.source
+    review.issues.extend(best.issues)
+    if not same_doi(entry.doi, getattr(best.fetched_data, "doi", "")):
+        doi_conflict = True
+        review.issues.append("DOI differs from candidate")
+    eligible = [c for c in candidates if c.confidence > 0.85 and c.is_match
+                and not c.author_initial_conflict and same_doi(entry.doi, c.fetched_data.doi)]
+    if best in eligible and not doi_conflict and entry.author and entry.title:
+        review.changes = apply_fix(entry, best.fetched_data, all_candidates=eligible)
+        review.status = "proposed" if review.changes else "match"
+    else:
+        review.status = "review"
+    if interactive:
+        review.candidates = candidates
+    return review
 
 
-    # --- Pass 2: Double Check ---
-    print("\n🔄 Double checking (Re-validation)...")
-    
-    entries = bib_parser.parse_file(str(bib_path))
-    reports = []
-    
-    with progress.progress_context(len(entries), "Verifying") as prog:
-         with ThreadPoolExecutor(max_workers=min(10, len(entries))) as executor:
-            # Note: validate_entry now returns tuple, need to handle
-            futures = {executor.submit(validate_entry, e, workflow, fetchers, comparator): e for e in entries}
-            
-            for future in as_completed(futures):
-                entry = futures[future]
-                try:
-                    best_result, _ = future.result() # Ignore candidates in verify pass
-                    reports.append(EntryReport(entry=entry, comparison=best_result))
-                    
-                    if best_result.is_match:
-                        prog.mark_success()
-                    else:
-                        prog.mark_error()
-                    prog.update(entry.key, "Verified", 1)
-                except Exception:
-                    prog.mark_error()
-                    prog.update(entry.key, "Failed", 1)
-                
-    # Summary
-    total = len(entries)
-    verified = sum(1 for r in reports if r.comparison and r.comparison.is_match)
-    issues = sum(1 for r in reports if r.comparison and r.comparison.has_issues)
-    not_found = sum(1 for r in reports if r.comparison and not r.comparison.is_match and not r.comparison.has_issues)
-    
-    
-    # Visual Final Status
-    ui.show_final_report(total, verified, issues, not_found, reports, fixed_count, fixed_details, removed_details)
-    print("")
+def run_fix_and_verify(bib_path, workflow, *, offline=False, output=None, write_bib=None, interactive=False):
+    """Prepare all results in memory. The source is never a save destination."""
+    source = Path(bib_path)
+    check_paths(source, [p for p in (output, write_bib) if p is not None])
+    original = source.read_bytes()
+    raw, entries = load_entries(original)
+    proposed = copy.deepcopy(entries)
+    local = LocalConferenceDB()
+    local.load()
+    fetchers = None if offline else create_fetchers()
+    comparator = MetadataComparator()
+
+    def inspect(entry):
+        return check_one(entry, workflow, local, fetchers, comparator, interactive)
+
+    # map keeps input order regardless of the order in which services respond.
+    with ThreadPoolExecutor(max_workers=min(8, len(entries))) as pool:
+        reviews = list(pool.map(inspect, proposed))
+
+    by_key = {review.key: review for review in reviews}
+    for keys in BibSanitizer.find_duplicates(entries).values():
+        for key in keys:
+            by_key[key].issues.append("Repeated title: " + ", ".join(keys))
+    if interactive:
+        for entry, review in zip(proposed, reviews):
+            if review.status == "review" and getattr(review, "candidates", None):
+                chosen = choose_candidate(entry, review.candidates)
+                if chosen:
+                    review.changes = apply_fix(entry, chosen.fetched_data)
+                    review.source = chosen.source
+                    review.status = "selected"
+
+    outputs = []
+    if write_bib:
+        outputs.append((write_bib, corrected_copy(original, raw, entries, proposed)))
+    report = render_report(reviews, offline)
+    if output:
+        text = render_report(reviews, offline, as_json=True) if output.suffix.lower() == ".json" else report
+        outputs.append((output, text.encode("utf-8")))
+    write_new(outputs)
+    print(report)
+    for path, _ in outputs:
+        print(f"Created {path}")
+    return reviews
+
 
 def apply_local_fix(entry, official) -> list:
     """
-    Apply fixes from local conference DB (ground truth).
+    Propose metadata from a matching conference record.
     Only updates year, booktitle, and entry type — not authors or title,
     since DBLP data for those may have different formatting conventions.
     """
     changes = []
     
-    # Year: conference year is ground truth
+    # Use the year of the matched proceedings record.
     if official.year and official.year != entry.year:
         year_int = int(official.year) if official.year.isdigit() else 0
         if 1950 <= year_int <= CURRENT_YEAR:
@@ -464,7 +330,7 @@ def apply_fix(entry, data, all_candidates=None) -> list:
         # Check if the result is effectively different from the original full string
         def simple_norm(s): return s.lower().replace(" ", "").strip()
         
-        if simple_norm(new_author_str) != simple_norm(entry.author):
+        if new_author_str and simple_norm(new_author_str) != simple_norm(entry.author):
              old_auth = (entry.author[:50] + '...') if len(entry.author) > 50 else entry.author
              new_auth_disp = (new_author_str[:50] + '...') if len(new_author_str) > 50 else new_author_str
              changes.append(f"Author: {old_auth} -> {new_auth_disp}")
