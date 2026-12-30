@@ -5,6 +5,8 @@ Review a BibTeX file against a bundled DBLP index and optional online sources.
 unmatched, ambiguous or affected by a service outage. Review proposed edits
 against the publication before using them in a paper.
 
+[Examples](examples) · [Dependencies](requirements.txt) · [Tests](tests) · [Source](src)
+
 ## Check two entries without a network connection
 
 Start in the repository root with Python 3.9+.
